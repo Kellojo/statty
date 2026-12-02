@@ -351,46 +351,76 @@ export function statusChanges(db: Db, id: string, limit = 50): Heartbeat[] {
 	).map(toHeartbeat);
 }
 
+type Counts = Map<string, { up: number; all: number }>;
+
+/** Up and up + down checks per monitor in [from, to), from the raw checks. Keep the span short. */
+function rawCounts(db: Db, ids: string[], from: number, to: number): Counts {
+	const result: Counts = new Map();
+	if (from >= to) return result;
+	const rows = db
+		.prepare(
+			`SELECT monitor_id, SUM(CASE WHEN status = 'up' THEN 1 ELSE 0 END) AS up, COUNT(*) AS "all"
+			FROM heartbeats
+			WHERE checked_at >= ? AND checked_at < ? AND status IN ('up', 'down')
+				AND monitor_id IN (${ids.map(() => '?').join(',')})
+			GROUP BY monitor_id`
+		)
+		.all(from, to, ...ids) as { monitor_id: string; up: number; all: number }[];
+	for (const r of rows) result.set(r.monitor_id, { up: r.up, all: r.all });
+	return result;
+}
+
+/** The same, for whole UTC days [fromDay, toDay), from the daily counts. */
+function dayCounts(db: Db, ids: string[], fromDay: number, toDay: number): Counts {
+	const result: Counts = new Map();
+	if (fromDay >= toDay) return result;
+	const rows = db
+		.prepare(
+			`SELECT monitor_id, SUM(up) AS up, SUM(up + down) AS "all"
+			FROM heartbeat_days
+			WHERE day >= ? AND day < ? AND monitor_id IN (${ids.map(() => '?').join(',')})
+			GROUP BY monitor_id`
+		)
+		.all(fromDay, toDay, ...ids) as { monitor_id: string; up: number; all: number }[];
+	for (const r of rows) result.set(r.monitor_id, { up: r.up, all: r.all });
+	return result;
+}
+
+/**
+ * Up and up + down checks per monitor since `from`: whole days from the daily counts,
+ * and only the partial first day and today from the raw checks.
+ */
+function countsSince(db: Db, ids: string[], from: number, now: number): Counts {
+	const today = Math.floor(now / DAY_MS);
+	const firstWholeDay = Math.min(Math.ceil(from / DAY_MS), today);
+	const parts = [
+		rawCounts(db, ids, from, firstWholeDay * DAY_MS),
+		dayCounts(db, ids, firstWholeDay, today),
+		rawCounts(db, ids, Math.max(from, today * DAY_MS), now + 1)
+	];
+	const total: Counts = new Map();
+	for (const part of parts) {
+		for (const [id, c] of part) {
+			const t = total.get(id) ?? { up: 0, all: 0 };
+			total.set(id, { up: t.up + c.up, all: t.all + c.all });
+		}
+	}
+	return total;
+}
+
 /** Uptime over the last day, week and 30 days: up checks over up + down ones. */
 export function uptimes(db: Db, ids: string[], now = Date.now()): Map<string, Uptime> {
 	const result = new Map<string, Uptime>(
 		ids.map((id) => [id, { day: null, week: null, month: null }])
 	);
 	if (ids.length === 0) return result;
-	const rows = db
-		.prepare(
-			`SELECT monitor_id,
-				SUM(CASE WHEN checked_at >= @day AND status = 'up' THEN 1 ELSE 0 END) AS day_up,
-				SUM(CASE WHEN checked_at >= @day AND status IN ('up','down') THEN 1 ELSE 0 END) AS day_all,
-				SUM(CASE WHEN checked_at >= @week AND status = 'up' THEN 1 ELSE 0 END) AS week_up,
-				SUM(CASE WHEN checked_at >= @week AND status IN ('up','down') THEN 1 ELSE 0 END) AS week_all,
-				SUM(CASE WHEN status = 'up' THEN 1 ELSE 0 END) AS month_up,
-				SUM(CASE WHEN status IN ('up','down') THEN 1 ELSE 0 END) AS month_all
-			FROM heartbeats
-			WHERE checked_at >= @month AND monitor_id IN (${ids.map((_, i) => `@id${i}`).join(',')})
-			GROUP BY monitor_id`
-		)
-		.all({
-			day: now - DAY_MS,
-			week: now - 7 * DAY_MS,
-			month: now - 30 * DAY_MS,
-			...Object.fromEntries(ids.map((id, i) => [`id${i}`, id]))
-		}) as {
-		monitor_id: string;
-		day_up: number;
-		day_all: number;
-		week_up: number;
-		week_all: number;
-		month_up: number;
-		month_all: number;
-	}[];
-	const pct = (up: number, all: number) => (all > 0 ? Math.round((up / all) * 10_000) / 100 : null);
-	for (const r of rows) {
-		result.set(r.monitor_id, {
-			day: pct(r.day_up, r.day_all),
-			week: pct(r.week_up, r.week_all),
-			month: pct(r.month_up, r.month_all)
-		});
+	const day = countsSince(db, ids, now - DAY_MS, now);
+	const week = countsSince(db, ids, now - 7 * DAY_MS, now);
+	const month = countsSince(db, ids, now - 30 * DAY_MS, now);
+	const pct = (c: { up: number; all: number } | undefined) =>
+		c && c.all > 0 ? Math.round((c.up / c.all) * 10_000) / 100 : null;
+	for (const id of ids) {
+		result.set(id, { day: pct(day.get(id)), week: pct(week.get(id)), month: pct(month.get(id)) });
 	}
 	return result;
 }
@@ -423,13 +453,15 @@ export function listPublicMonitors(db: Db, days = 90, now = Date.now()): PublicM
 	const rows = ids.length
 		? (db
 				.prepare(
-					`SELECT monitor_id, (checked_at / ${DAY_MS}) AS day,
-						SUM(CASE WHEN status = 'up' THEN 1 ELSE 0 END) AS up,
-						SUM(CASE WHEN status = 'down' THEN 1 ELSE 0 END) AS down
-					FROM heartbeats WHERE checked_at >= ? AND monitor_id IN (${ids.map(() => '?').join(',')})
-					GROUP BY monitor_id, day`
+					`SELECT monitor_id, day, up, down FROM heartbeat_days
+					WHERE day >= ? AND monitor_id IN (${ids.map(() => '?').join(',')})`
 				)
-				.all(start, ...ids) as { monitor_id: string; day: number; up: number; down: number }[])
+				.all(start / DAY_MS, ...ids) as {
+				monitor_id: string;
+				day: number;
+				up: number;
+				down: number;
+			}[])
 		: [];
 	const byMonitor = new Map<string, Map<number, { up: number; down: number }>>();
 	for (const r of rows) {
@@ -465,7 +497,10 @@ export function listPublicMonitors(db: Db, days = 90, now = Date.now()): PublicM
 
 /** Drops checks older than `days` days. */
 export function pruneHeartbeats(db: Db, days: number, now = Date.now()): number {
-	return db.prepare('DELETE FROM heartbeats WHERE checked_at < ?').run(now - days * DAY_MS).changes;
+	const cutoff = now - days * DAY_MS;
+	// Daily counts go once their whole day is past the cutoff, like the checks they count.
+	db.prepare('DELETE FROM heartbeat_days WHERE day < ?').run(Math.floor(cutoff / DAY_MS));
+	return db.prepare('DELETE FROM heartbeats WHERE checked_at < ?').run(cutoff).changes;
 }
 
 /** Marks monitors as declared by the monitors file, or no longer declared by it. */

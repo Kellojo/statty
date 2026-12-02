@@ -5,6 +5,7 @@ import {
 	findMonitor,
 	listPublicMonitors,
 	MonitorInputError,
+	pruneHeartbeats,
 	recordCheck,
 	statusChanges,
 	updateMonitor,
@@ -144,6 +145,39 @@ describe('monitors repo', () => {
 		expect(pub.days).toHaveLength(90);
 		expect(pub.days.at(-1)?.down).toBe(1);
 		expect(pub).not.toHaveProperty('url');
+	});
+
+	it('matches the raw checks across day boundaries and after pruning', () => {
+		const db = fresh();
+		const m = createMonitor(db, { name: 'a', type: 'http', url: 'https://a', retries: 0 }, null);
+		const DAY = 86_400_000;
+		const now = Math.floor(Date.now() / DAY) * DAY + 6 * 3_600_000; // 06:00 UTC today
+		// Every 3 hours for 40 days; every 4th check down.
+		let i = 0;
+		for (let t = now - 40 * DAY; t <= now; t += 3 * 3_600_000, i++) {
+			const status = i % 4 === 0 ? 'down' : 'up';
+			recordCheck(db, m.id, { status, latencyMs: 1, message: null }, t);
+		}
+		const raw = (from: number) => {
+			const r = db
+				.prepare(
+					`SELECT SUM(status = 'up') AS up, COUNT(*) AS n FROM heartbeats
+					WHERE monitor_id = ? AND checked_at >= ?`
+				)
+				.get(m.id, from) as { up: number; n: number };
+			return Math.round((r.up / r.n) * 10_000) / 100;
+		};
+		const up = uptimes(db, [m.id], now).get(m.id)!;
+		expect(up.day).toBe(raw(now - DAY));
+		expect(up.week).toBe(raw(now - 7 * DAY));
+		expect(up.month).toBe(raw(now - 30 * DAY));
+		const [pub] = listPublicMonitors(db, 90, now);
+		expect(pub.days.filter((d) => d.uptime !== null)).toHaveLength(41);
+		expect(pub.days.at(-2)).toMatchObject({ uptime: 75, down: 2 });
+
+		pruneHeartbeats(db, 10, now);
+		const [pruned] = listPublicMonitors(db, 90, now);
+		expect(pruned.days.filter((d) => d.uptime !== null)).toHaveLength(11);
 	});
 });
 

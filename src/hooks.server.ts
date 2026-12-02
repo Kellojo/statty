@@ -3,6 +3,7 @@ import { sequence } from '@sveltejs/kit/hooks';
 import { building } from '$app/environment';
 import { svelteKitHandler } from 'better-auth/svelte-kit';
 import { auth } from '$lib/server/auth/index.js';
+import { compressHandle } from '$lib/server/compress.js';
 import { csrfHandle } from '$lib/server/csrf.js';
 import { closeDb } from '$lib/server/db/index.js';
 import { startScheduler, stopScheduler } from '$lib/server/monitor/scheduler.js';
@@ -36,4 +37,4 @@ const sessionHandle: Handle = async ({ event, resolve }) => {
 	return resolve(event);
 };
 
-export const handle: Handle = sequence(csrfHandle, authRoutes, sessionHandle);
+export const handle: Handle = sequence(compressHandle, csrfHandle, authRoutes, sessionHandle);
