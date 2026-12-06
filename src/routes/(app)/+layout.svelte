@@ -13,6 +13,7 @@
 	import BrandMark from '$lib/components/app/BrandMark.svelte';
 	import { signOutToLogin } from '$lib/auth-client.js';
 	import { dashboardStream } from '$lib/live/monitors.svelte.js';
+	import { version } from '$lib/version.js';
 	import type { LayoutData } from './$types';
 
 	let { data, children }: { data: LayoutData; children: Snippet } = $props();
@@ -45,10 +46,23 @@
 		class="sticky top-0 z-40 border-b border-border/60 bg-background/80 pt-(--safe-top) backdrop-blur-md"
 	>
 		<div class="mx-auto flex h-14 w-full max-w-6xl items-center gap-2 px-4 md:px-6">
-			<a href={resolve('/')} class="mr-3 flex items-center gap-2 rounded-lg">
-				<BrandMark class="size-7 rounded-lg" />
-				<span class="font-semibold tracking-tight max-sm:sr-only">Statty</span>
-			</a>
+			<div class="mr-3 flex items-center gap-2">
+				<a href={resolve('/')} class="rounded-lg" aria-label="Statty, monitors">
+					<BrandMark class="size-7 rounded-lg" />
+				</a>
+				<span class="flex items-baseline gap-1.5 max-sm:hidden">
+					<a
+						href="https://github.com/Kellojo/statty"
+						target="_blank"
+						rel="noopener noreferrer"
+						class="font-semibold tracking-tight underline-offset-4 hover:underline"
+						title="Statty on GitHub"
+					>
+						Statty
+					</a>
+					<span class="text-xs text-muted-foreground">v{version}</span>
+				</span>
+			</div>
 			<nav class="flex items-center gap-1" aria-label="Main">
 				{#each NAV as item (item.href)}
 					<a

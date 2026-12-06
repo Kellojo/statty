@@ -310,16 +310,16 @@ export function recordCheck(
 /** The latest `limit` checks of each monitor, oldest first. */
 export function recentHeartbeats(db: Db, ids: string[], limit: number): Map<string, Heartbeat[]> {
 	const result = new Map<string, Heartbeat[]>(ids.map((id) => [id, []]));
-	if (ids.length === 0) return result;
-	const rows = db
-		.prepare(
-			`SELECT monitor_id, status, latency_ms, message, checked_at FROM (
-				SELECT h.*, ROW_NUMBER() OVER (PARTITION BY monitor_id ORDER BY checked_at DESC) AS rn
-				FROM heartbeats h WHERE monitor_id IN (${ids.map(() => '?').join(',')})
-			) WHERE rn <= ? ORDER BY checked_at`
-		)
-		.all(...ids, limit) as HeartbeatRow[];
-	for (const row of rows) result.get(row.monitor_id)?.push(toHeartbeat(row));
+	// One indexed lookup per monitor reads just `limit` rows each. (A ROW_NUMBER() window over
+	// all monitors numbers every stored check first: seconds with a few dozen monitors.)
+	const stmt = db.prepare(
+		`SELECT monitor_id, status, latency_ms, message, checked_at FROM heartbeats
+		WHERE monitor_id = ? ORDER BY checked_at DESC LIMIT ?`
+	);
+	for (const id of ids) {
+		const rows = stmt.all(id, limit) as HeartbeatRow[];
+		result.set(id, rows.reverse().map(toHeartbeat));
+	}
 	return result;
 }
 
@@ -342,10 +342,9 @@ export function statusChanges(db: Db, id: string, limit = 50): Heartbeat[] {
 	return (
 		db
 			.prepare(
-				`SELECT monitor_id, status, latency_ms, message, checked_at FROM (
-					SELECT h.*, LAG(status) OVER (ORDER BY checked_at) AS prev
-					FROM heartbeats h WHERE monitor_id = ?
-				) WHERE prev IS NULL OR prev <> status ORDER BY checked_at DESC LIMIT ?`
+				`SELECT h.monitor_id, h.status, h.latency_ms, h.message, h.checked_at
+				FROM status_changes c JOIN heartbeats h ON h.id = c.heartbeat_id
+				WHERE c.monitor_id = ? ORDER BY c.checked_at DESC LIMIT ?`
 			)
 			.all(id, limit) as HeartbeatRow[]
 	).map(toHeartbeat);

@@ -6,6 +6,7 @@ import {
 	listPublicMonitors,
 	MonitorInputError,
 	pruneHeartbeats,
+	recentHeartbeats,
 	recordCheck,
 	statusChanges,
 	updateMonitor,
@@ -101,6 +102,31 @@ describe('monitors repo', () => {
 			'up'
 		);
 		expect(statusChanges(db, m.id).map((c) => c.status)).toEqual(['up', 'down', 'pending']);
+	});
+
+	it('lists status changes and the latest checks per monitor', () => {
+		const db = fresh();
+		const a = createMonitor(db, { name: 'a', type: 'http', url: 'https://a', retries: 0 }, null);
+		const b = createMonitor(db, { name: 'b', type: 'docker', container: 'b', retries: 0 }, null);
+		const statuses = ['up', 'up', 'down', 'down', 'up', 'up', 'up'] as const;
+		statuses.forEach((status, i) => {
+			recordCheck(db, a.id, { status, latencyMs: i, message: null }, (i + 1) * 1000);
+			recordCheck(db, b.id, { status: 'up', latencyMs: i, message: null }, (i + 1) * 1000 + 1);
+		});
+		expect(statusChanges(db, a.id).map((c) => [c.status, c.checkedAt])).toEqual([
+			['up', 5000],
+			['down', 3000],
+			['up', 1000]
+		]);
+		expect(statusChanges(db, b.id, 10)).toHaveLength(1);
+
+		const recent = recentHeartbeats(db, [a.id, b.id], 3);
+		expect(recent.get(a.id)!.map((h) => h.checkedAt)).toEqual([5000, 6000, 7000]);
+		expect(recent.get(b.id)!.map((h) => h.latencyMs)).toEqual([4, 5, 6]);
+
+		// Pruned checks take their changes with them.
+		pruneHeartbeats(db, 1, 4000 + 86_400_000);
+		expect(statusChanges(db, a.id).map((c) => c.checkedAt)).toEqual([5000]);
 	});
 
 	it('goes down after three failed checks in a row by default', () => {
